@@ -88,7 +88,6 @@ const createTicket = async (req, res) => {
     }
 };
 
-
 // GET MY TICKETS
 const getMyTickets = async (req, res) => {
     try {
@@ -127,7 +126,6 @@ const getMyTickets = async (req, res) => {
     }
 };
 
-
 // GET TICKET BY ID
 const getTicketById = async (req, res) => {
     try {
@@ -157,16 +155,28 @@ const getTicketById = async (req, res) => {
 
         const params = [ticketId];
 
-        // Customers can only view their own tickets
         if (role === 'CUSTOMER') {
             query += ' AND t.requester_id = ?';
             params.push(userId);
         }
-
-        // Support agents can only view assigned tickets
         else if (role === 'SUPPORT_AGENT') {
             query += ' AND t.assigned_to = ?';
             params.push(userId);
+        }
+        else if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (users.length === 0 || users[0].team_id === null) {
+                return res.status(403).json({
+                    message: 'No team assigned to this user'
+                });
+            }
+
+            query += ' AND t.team_id = ?';
+            params.push(users[0].team_id);
         }
 
         const [tickets] = await db.query(query, params);
@@ -190,12 +200,14 @@ const getTicketById = async (req, res) => {
         });
     }
 };
-//update ticket status
 
+// UPDATE TICKET STATUS
 const updateTicketStatus = async (req, res) => {
     try {
         const ticketId = req.params.id;
         const { status } = req.body;
+        const userId = req.user.user_id;
+        const role = req.user.role;
 
         const allowedStatuses = [
             'OPEN',
@@ -211,8 +223,11 @@ const updateTicketStatus = async (req, res) => {
             });
         }
 
+        // Check whether ticket exists
         const [tickets] = await db.query(
-            'SELECT ticket_id FROM tickets WHERE ticket_id = ?',
+            `SELECT ticket_id, team_id, assigned_to
+             FROM tickets
+             WHERE ticket_id = ?`,
             [ticketId]
         );
 
@@ -222,6 +237,37 @@ const updateTicketStatus = async (req, res) => {
             });
         }
 
+        const ticket = tickets[0];
+
+        // Check support agent access
+        if (
+            role === 'SUPPORT_AGENT' &&
+            Number(ticket.assigned_to) !== Number(userId)
+        ) {
+            return res.status(403).json({
+                message: 'Access denied'
+            });
+        }
+
+        // Check team lead access
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (
+                users.length === 0 ||
+                users[0].team_id === null ||
+                Number(users[0].team_id) !== Number(ticket.team_id)
+            ) {
+                return res.status(403).json({
+                    message: 'Access denied'
+                });
+            }
+        }
+
+        // Update ticket status
         await db.query(
             'UPDATE tickets SET status = ? WHERE ticket_id = ?',
             [status, ticketId]
@@ -229,8 +275,8 @@ const updateTicketStatus = async (req, res) => {
 
         return res.status(200).json({
             message: 'Ticket status updated successfully',
-            ticket_id: ticketId,
-            status: status
+            ticket_id: Number(ticketId),
+            status
         });
 
     } catch (error) {
@@ -242,22 +288,28 @@ const updateTicketStatus = async (req, res) => {
     }
 };
 
-// ASSIGN TICKET TO SUPPORT AGENT
 
+// ASSIGN TICKET TO SUPPORT AGENT
 const assignTicket = async (req, res) => {
     try {
         const ticketId = req.params.id;
         const { assigned_to } = req.body;
+        const userId = req.user.user_id;
+        const role = req.user.role;
 
-        if (!assigned_to) {
+        if (
+            !assigned_to ||
+            !Number.isInteger(Number(assigned_to)) ||
+            Number(assigned_to) <= 0
+        ) {
             return res.status(400).json({
-                message: 'Support agent ID is required'
+                message: 'Valid support agent ID is required'
             });
         }
 
-        // Check whether the ticket exists
+        // Check whether ticket exists
         const [tickets] = await db.query(
-            'SELECT ticket_id FROM tickets WHERE ticket_id = ?',
+            'SELECT ticket_id, team_id FROM tickets WHERE ticket_id = ?',
             [ticketId]
         );
 
@@ -267,9 +319,29 @@ const assignTicket = async (req, res) => {
             });
         }
 
-        // Check whether the user exists and is a support agent
+        const ticket = tickets[0];
+
+        // Restrict team leads to their own team's tickets
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (
+                users.length === 0 ||
+                Number(users[0].team_id) !== Number(ticket.team_id)
+            ) {
+                return res.status(403).json({
+                    message: 'Team Leads can only assign tickets within their own team'
+                });
+            }
+        }
+
+        // Check whether support agent exists and is active
         const [agents] = await db.query(
-            `SELECT user_id FROM users
+            `SELECT user_id, team_id
+             FROM users
              WHERE user_id = ?
              AND role = 'SUPPORT_AGENT'
              AND status = 'ACTIVE'`,
@@ -282,7 +354,17 @@ const assignTicket = async (req, res) => {
             });
         }
 
-        // Assign the ticket
+        // Check whether agent belongs to the ticket's team
+        if (
+            ticket.team_id === null ||
+            Number(agents[0].team_id) !== Number(ticket.team_id)
+        ) {
+            return res.status(400).json({
+                message: 'Support agent does not belong to the assigned team'
+            });
+        }
+
+        // Assign ticket to support agent
         await db.query(
             'UPDATE tickets SET assigned_to = ? WHERE ticket_id = ?',
             [assigned_to, ticketId]
@@ -290,8 +372,8 @@ const assignTicket = async (req, res) => {
 
         return res.status(200).json({
             message: 'Ticket assigned successfully',
-            ticket_id: ticketId,
-            assigned_to: assigned_to
+            ticket_id: Number(ticketId),
+            assigned_to: Number(assigned_to)
         });
 
     } catch (error) {
@@ -302,7 +384,6 @@ const assignTicket = async (req, res) => {
         });
     }
 };
-
 
 // ADD TICKET MESSAGE
 const addTicketMessage = async (req, res) => {
@@ -393,6 +474,7 @@ const addTicketMessage = async (req, res) => {
 };
 
 
+
 // GET TICKET MESSAGES
 const getTicketMessages = async (req, res) => {
     try {
@@ -402,7 +484,7 @@ const getTicketMessages = async (req, res) => {
 
         // Check whether ticket exists
         const [tickets] = await db.query(
-            `SELECT ticket_id, requester_id, assigned_to
+            `SELECT ticket_id, requester_id, assigned_to, team_id
              FROM tickets
              WHERE ticket_id = ?`,
             [ticketId]
@@ -416,26 +498,45 @@ const getTicketMessages = async (req, res) => {
 
         const ticket = tickets[0];
 
-        // Check access permissions
+        // Check customer access
         if (
             role === 'CUSTOMER' &&
-            ticket.requester_id !== userId
+            Number(ticket.requester_id) !== Number(userId)
         ) {
             return res.status(403).json({
                 message: 'Access denied'
             });
         }
 
+        // Check support agent access
         if (
             role === 'SUPPORT_AGENT' &&
-            ticket.assigned_to !== userId
+            Number(ticket.assigned_to) !== Number(userId)
         ) {
             return res.status(403).json({
                 message: 'Access denied'
             });
         }
 
-        // Fetch messages
+        // Check team lead access
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (
+                users.length === 0 ||
+                users[0].team_id === null ||
+                Number(users[0].team_id) !== Number(ticket.team_id)
+            ) {
+                return res.status(403).json({
+                    message: 'Access denied'
+                });
+            }
+        }
+
+        // Fetch ticket messages
         let query = `
             SELECT
                 tm.message_id,
@@ -478,6 +579,452 @@ const getTicketMessages = async (req, res) => {
 };
 
 
+// GET SHARED INBOX WITH FILTERS
+const getSharedInbox = async (req, res) => {
+    try {
+        const userId = req.user.user_id;
+        const role = req.user.role;
+
+        const {
+            status,
+            priority,
+            category_id,
+            assigned_to,
+            team_id
+        } = req.query;
+
+        let query = `
+            SELECT
+                t.ticket_id,
+                t.subject,
+                t.description,
+                requester.full_name AS requester_name,
+                tc.category_name,
+                teams.team_name,
+                agent.full_name AS assigned_agent,
+                t.priority,
+                t.status,
+                t.created_at
+            FROM tickets t
+
+            JOIN users requester
+                ON t.requester_id = requester.user_id
+
+            LEFT JOIN ticket_categories tc
+                ON t.category_id = tc.category_id
+
+            LEFT JOIN teams
+                ON t.team_id = teams.team_id
+
+            LEFT JOIN users agent
+                ON t.assigned_to = agent.user_id
+        `;
+
+        const conditions = [];
+        const params = [];
+
+        // ROLE-BASED ACCESS
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (users.length === 0 || users[0].team_id === null) {
+                return res.status(200).json({
+                    message: 'No team assigned',
+                    total_tickets: 0,
+                    tickets: []
+                });
+            }
+
+            conditions.push('t.team_id = ?');
+            params.push(users[0].team_id);
+        }
+
+        else if (role === 'SUPPORT_AGENT') {
+            conditions.push('t.assigned_to = ?');
+            params.push(userId);
+        }
+
+        else if (role !== 'ADMIN') {
+            return res.status(403).json({
+                message: 'Access denied'
+            });
+        }
+
+        // FILTER BY STATUS
+        if (status) {
+            const allowedStatuses = [
+                'OPEN',
+                'IN_PROGRESS',
+                'WAITING_FOR_CUSTOMER',
+                'RESOLVED',
+                'CLOSED'
+            ];
+
+            if (!allowedStatuses.includes(status)) {
+                return res.status(400).json({
+                    message: 'Invalid ticket status'
+                });
+            }
+
+            conditions.push('t.status = ?');
+            params.push(status);
+        }
+
+        // FILTER BY PRIORITY
+        if (priority) {
+            const allowedPriorities = [
+                'LOW',
+                'NORMAL',
+                'HIGH',
+                'URGENT'
+            ];
+
+            if (!allowedPriorities.includes(priority)) {
+                return res.status(400).json({
+                    message: 'Invalid ticket priority'
+                });
+            }
+
+            conditions.push('t.priority = ?');
+            params.push(priority);
+        }
+
+        // FILTER BY CATEGORY
+        if (category_id !== undefined) {
+            if (!/^[1-9]\d*$/.test(category_id)) {
+                return res.status(400).json({
+                    message: 'Invalid category ID'
+                });
+            }
+
+            conditions.push('t.category_id = ?');
+            params.push(category_id);
+        }
+
+        // FILTER BY ASSIGNED AGENT
+        if (assigned_to !== undefined) {
+            if (!/^[1-9]\d*$/.test(assigned_to)) {
+                return res.status(400).json({
+                    message: 'Invalid assigned agent ID'
+                });
+            }
+
+            conditions.push('t.assigned_to = ?');
+            params.push(assigned_to);
+        }
+
+        // FILTER BY TEAM
+        if (team_id !== undefined) {
+            if (!/^[1-9]\d*$/.test(team_id)) {
+                return res.status(400).json({
+                    message: 'Invalid team ID'
+                });
+            }
+
+            conditions.push('t.team_id = ?');
+            params.push(team_id);
+        }
+
+        // BUILD FILTER QUERY
+        if (conditions.length > 0) {
+            query += ' WHERE ' + conditions.join(' AND ');
+        }
+
+        query += ' ORDER BY t.created_at DESC';
+
+        const [tickets] = await db.query(query, params);
+
+        return res.status(200).json({
+            message: 'Shared inbox fetched successfully',
+            total_tickets: tickets.length,
+            tickets
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to fetch shared inbox'
+        });
+    }
+};
+
+
+// ASSIGN TICKET TO TEAM
+const assignTicketToTeam = async (req, res) => {
+    try {
+        const ticketId = req.params.id;
+        const { team_id } = req.body;
+        const userId = req.user.user_id;
+        const role = req.user.role;
+
+        if (!team_id || !Number.isInteger(Number(team_id)) || Number(team_id) <= 0) {
+            return res.status(400).json({
+                message: 'Valid team ID is required'
+            });
+        }
+
+        // Check whether ticket exists
+        const [tickets] = await db.query(
+            'SELECT ticket_id FROM tickets WHERE ticket_id = ?',
+            [ticketId]
+        );
+
+        if (tickets.length === 0) {
+            return res.status(404).json({
+                message: 'Ticket not found'
+            });
+        }
+
+        // Check whether team exists
+        const [teams] = await db.query(
+            'SELECT team_id FROM teams WHERE team_id = ?',
+            [team_id]
+        );
+
+        if (teams.length === 0) {
+            return res.status(404).json({
+                message: 'Team not found'
+            });
+        }
+
+        // Restrict team leads to their own team
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (
+                users.length === 0 ||
+                Number(users[0].team_id) !== Number(team_id)
+            ) {
+                return res.status(403).json({
+                    message: 'Team Leads can only assign tickets to their own team'
+                });
+            }
+        }
+
+        // Assign ticket to team
+        await db.query(
+            'UPDATE tickets SET team_id = ?, assigned_to = NULL WHERE ticket_id = ?',
+            [team_id, ticketId]
+        );
+
+        return res.status(200).json({
+            message: 'Ticket assigned to team successfully',
+            ticket_id: Number(ticketId),
+            team_id: Number(team_id)
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to assign ticket to team'
+        });
+    }
+};
+
+
+// GET TEAM TICKETS
+const getTeamTickets = async (req, res) => {
+    try {
+        const userId = req.user.user_id;
+
+        // Get logged-in team lead's team
+        const [users] = await db.query(
+            `SELECT team_id
+             FROM users
+             WHERE user_id = ?`,
+            [userId]
+        );
+
+        if (users.length === 0 || users[0].team_id === null) {
+            return res.status(404).json({
+                message: 'No team assigned to this user'
+            });
+        }
+
+        const teamId = users[0].team_id;
+
+        // Fetch all tickets belonging to the team
+        const [tickets] = await db.query(
+            `SELECT
+                t.ticket_id,
+                t.subject,
+                t.description,
+                requester.full_name AS requester_name,
+                tc.category_name,
+                teams.team_name,
+                agent.full_name AS assigned_agent,
+                t.priority,
+                t.status,
+                t.created_at
+             FROM tickets t
+
+             JOIN users requester
+                ON t.requester_id = requester.user_id
+
+             LEFT JOIN ticket_categories tc
+                ON t.category_id = tc.category_id
+
+             LEFT JOIN teams
+                ON t.team_id = teams.team_id
+
+             LEFT JOIN users agent
+                ON t.assigned_to = agent.user_id
+
+             WHERE t.team_id = ?
+             ORDER BY t.created_at DESC`,
+            [teamId]
+        );
+
+        return res.status(200).json({
+            message: 'Team tickets fetched successfully',
+            team_id: teamId,
+            total_tickets: tickets.length,
+            tickets
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to fetch team tickets'
+        });
+    }
+};
+
+// GET AGENT WORKLOAD
+const getAgentWorkload = async (req, res) => {
+    try {
+        const userId = req.user.user_id;
+        const role = req.user.role;
+
+        let query = `
+            SELECT
+                u.user_id,
+                u.full_name AS agent_name,
+                COUNT(t.ticket_id) AS total_tickets,
+                COUNT(CASE WHEN t.status = 'OPEN' THEN 1 END) AS open_tickets,
+                COUNT(CASE WHEN t.status = 'IN_PROGRESS' THEN 1 END) AS in_progress_tickets,
+                COUNT(CASE WHEN t.status = 'WAITING_FOR_CUSTOMER' THEN 1 END) AS waiting_tickets,
+                COUNT(CASE WHEN t.status = 'RESOLVED' THEN 1 END) AS resolved_tickets,
+                COUNT(CASE WHEN t.status = 'CLOSED' THEN 1 END) AS closed_tickets
+            FROM users u
+            LEFT JOIN tickets t ON u.user_id = t.assigned_to
+            WHERE u.role = 'SUPPORT_AGENT'
+        `;
+
+        const params = [];
+
+        // Restrict team leads to their own team's agents
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (users.length === 0 || users[0].team_id === null) {
+                return res.status(403).json({
+                    message: 'No team assigned to this user'
+                });
+            }
+
+            query += ' AND u.team_id = ?';
+            params.push(users[0].team_id);
+        }
+
+        query += `
+            GROUP BY u.user_id, u.full_name
+            ORDER BY total_tickets DESC
+        `;
+
+        const [agents] = await db.query(query, params);
+
+        return res.status(200).json({
+            message: 'Agent workload fetched successfully',
+            total_agents: agents.length,
+            agents
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to fetch agent workload'
+        });
+    }
+};
+
+
+// GET UNASSIGNED TICKETS
+const getUnassignedTickets = async (req, res) => {
+    try {
+        const userId = req.user.user_id;
+        const role = req.user.role;
+
+        let query = `
+            SELECT
+                t.ticket_id,
+                t.subject,
+                t.description,
+                requester.full_name AS requester_name,
+                tc.category_name,
+                teams.team_name,
+                t.priority,
+                t.status,
+                t.created_at
+            FROM tickets t
+            JOIN users requester ON t.requester_id = requester.user_id
+            LEFT JOIN ticket_categories tc ON t.category_id = tc.category_id
+            LEFT JOIN teams ON t.team_id = teams.team_id
+            WHERE t.assigned_to IS NULL
+        `;
+
+        const params = [];
+
+        // Restrict team leads to their own team
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [userId]
+            );
+
+            if (users.length === 0 || users[0].team_id === null) {
+                return res.status(403).json({
+                    message: 'No team assigned to this user'
+                });
+            }
+
+            query += ' AND t.team_id = ?';
+            params.push(users[0].team_id);
+        }
+
+        query += ' ORDER BY t.created_at DESC';
+
+        const [tickets] = await db.query(query, params);
+
+        return res.status(200).json({
+            message: 'Unassigned tickets fetched successfully',
+            total_tickets: tickets.length,
+            tickets
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to fetch unassigned tickets'
+        });
+    }
+};
+
+
 module.exports = {
     createTicket,
     getMyTickets,
@@ -485,5 +1032,10 @@ module.exports = {
     updateTicketStatus,
     assignTicket,
     addTicketMessage,
-    getTicketMessages
+    getTicketMessages,
+    getSharedInbox,
+    assignTicketToTeam,
+    getTeamTickets,
+    getAgentWorkload,
+    getUnassignedTickets
 };

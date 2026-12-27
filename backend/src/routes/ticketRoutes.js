@@ -8,7 +8,13 @@ const {
     updateTicketStatus,
     assignTicket,
     addTicketMessage,
-    getTicketMessages
+    getTicketMessages,
+    getSharedInbox,
+    assignTicketToTeam,
+    getTeamTickets,
+    getAgentWorkload,
+    getUnassignedTickets
+    
 } = require('../controllers/ticketController');
 
 const authenticateUser = require('../middleware/authMiddleware');
@@ -16,26 +22,59 @@ const authorizeRoles = require('../middleware/roleMiddleware');
 
 const router = express.Router();
 
-// Create ticket
+// CREATE TICKET
 router.post(
     '/',
     authenticateUser,
     createTicket
 );
 
-// Get logged-in user's tickets
+// GET MY TICKETS
 router.get(
     '/my',
     authenticateUser,
     getMyTickets
 );
-//get ticket  by  id
+
+// GET SHARED INBOX
+router.get(
+    '/inbox',
+    authenticateUser,
+    authorizeRoles('ADMIN', 'TEAM_LEAD', 'SUPPORT_AGENT'),
+    getSharedInbox
+);
+
+// GET TEAM TICKETS
+router.get(
+    '/team',
+    authenticateUser,
+    authorizeRoles('TEAM_LEAD'),
+    getTeamTickets
+);
+
+// GET AGENT WORKLOAD
+router.get(
+    '/agent-workload',
+    authenticateUser,
+    authorizeRoles('TEAM_LEAD', 'ADMIN'),
+    getAgentWorkload
+);
+
+// GET UNASSIGNED TICKETS
+router.get(
+    '/unassigned',
+    authenticateUser,
+    authorizeRoles('TEAM_LEAD', 'ADMIN'),
+    getUnassignedTickets
+);
+// GET TICKET BY ID
 router.get(
     '/:id',
     authenticateUser,
     getTicketById
 );
-//update
+
+// UPDATE TICKET STATUS
 router.patch(
     '/:id/status',
     authenticateUser,
@@ -43,22 +82,37 @@ router.patch(
     updateTicketStatus
 );
 
+// ASSIGN TICKET TO SUPPORT AGENT
 router.patch(
     '/:id/assign',
     authenticateUser,
     authorizeRoles('ADMIN', 'TEAM_LEAD'),
     assignTicket
 );
+
+// ASSIGN TICKET TO TEAM
+router.patch(
+    '/:id/assign-team',
+    authenticateUser,
+    authorizeRoles('ADMIN', 'TEAM_LEAD'),
+    assignTicketToTeam
+);
+
 // ADD TICKET MESSAGE
 router.post(
     '/:id/messages',
     authenticateUser,
     addTicketMessage
 );
+
 // GET TICKET MESSAGES
 router.get(
     '/:id/messages',
     authenticateUser,
     getTicketMessages
 );
+
+
+
 module.exports = router;
+
