@@ -7,13 +7,16 @@ const {
     getTicketById,
     updateTicketStatus,
     assignTicket,
+    acceptHandoff,
     addTicketMessage,
     getTicketMessages,
     getSharedInbox,
     assignTicketToTeam,
     getTeamTickets,
     getAgentWorkload,
-    getUnassignedTickets
+    getUnassignedTickets,
+    resolveTicket,
+    confirmTicketResolution
     
 } = require('../controllers/ticketController');
 
@@ -112,6 +115,30 @@ router.get(
     getTicketMessages
 );
 
+// ACCEPT AI HANDOFF
+router.patch(
+    '/:id/handoff/accept',
+    authenticateUser,
+    authorizeRoles('SUPPORT_AGENT'),
+    acceptHandoff
+);
+
+// RESOLVE TICKET
+router.patch(
+    '/:id/resolve',
+    authenticateUser,
+    authorizeRoles('SUPPORT_AGENT'),
+    resolveTicket
+);
+
+
+ // CUSTOMER CONFIRMS TICKET RESOLUTION
+router.patch(
+    '/:id/confirm-resolution',
+    authenticateUser,
+    authorizeRoles('CUSTOMER'),
+    confirmTicketResolution
+);
 
 
 module.exports = router;

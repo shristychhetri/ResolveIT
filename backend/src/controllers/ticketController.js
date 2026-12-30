@@ -289,8 +289,11 @@ const updateTicketStatus = async (req, res) => {
 };
 
 
+
 // ASSIGN TICKET TO SUPPORT AGENT
 const assignTicket = async (req, res) => {
+    const connection = await db.getConnection();
+
     try {
         const ticketId = req.params.id;
         const { assigned_to } = req.body;
@@ -307,13 +310,20 @@ const assignTicket = async (req, res) => {
             });
         }
 
+        await connection.beginTransaction();
+
         // Check whether ticket exists
-        const [tickets] = await db.query(
-            'SELECT ticket_id, team_id FROM tickets WHERE ticket_id = ?',
+        const [tickets] = await connection.query(
+            `SELECT ticket_id, team_id
+             FROM tickets
+             WHERE ticket_id = ?
+             FOR UPDATE`,
             [ticketId]
         );
 
         if (tickets.length === 0) {
+            await connection.rollback();
+
             return res.status(404).json({
                 message: 'Ticket not found'
             });
@@ -321,9 +331,9 @@ const assignTicket = async (req, res) => {
 
         const ticket = tickets[0];
 
-        // Restrict team leads to their own team's tickets
+        // Restrict Team Leads to their own team's tickets
         if (role === 'TEAM_LEAD') {
-            const [users] = await db.query(
+            const [users] = await connection.query(
                 'SELECT team_id FROM users WHERE user_id = ?',
                 [userId]
             );
@@ -332,6 +342,8 @@ const assignTicket = async (req, res) => {
                 users.length === 0 ||
                 Number(users[0].team_id) !== Number(ticket.team_id)
             ) {
+                await connection.rollback();
+
                 return res.status(403).json({
                     message: 'Team Leads can only assign tickets within their own team'
                 });
@@ -339,7 +351,7 @@ const assignTicket = async (req, res) => {
         }
 
         // Check whether support agent exists and is active
-        const [agents] = await db.query(
+        const [agents] = await connection.query(
             `SELECT user_id, team_id
              FROM users
              WHERE user_id = ?
@@ -349,6 +361,8 @@ const assignTicket = async (req, res) => {
         );
 
         if (agents.length === 0) {
+            await connection.rollback();
+
             return res.status(400).json({
                 message: 'Invalid or inactive support agent'
             });
@@ -359,31 +373,203 @@ const assignTicket = async (req, res) => {
             ticket.team_id === null ||
             Number(agents[0].team_id) !== Number(ticket.team_id)
         ) {
+            await connection.rollback();
+
             return res.status(400).json({
                 message: 'Support agent does not belong to the assigned team'
             });
         }
 
         // Assign ticket to support agent
-        await db.query(
-            'UPDATE tickets SET assigned_to = ? WHERE ticket_id = ?',
+        await connection.query(
+            `UPDATE tickets
+             SET assigned_to = ?
+             WHERE ticket_id = ?`,
             [assigned_to, ticketId]
         );
+
+        // Check whether this ticket has an escalated AI conversation
+        const [conversations] = await connection.query(
+            `SELECT conversation_id
+             FROM ai_conversations
+             WHERE ticket_id = ?
+             AND status = 'ESCALATED'
+             ORDER BY conversation_id DESC
+             LIMIT 1`,
+            [ticketId]
+        );
+
+        let handoffId = null;
+
+        // Create handoff record for AI-escalated tickets
+        if (conversations.length > 0) {
+
+                // Cancel previous pending handoffs during reassignment
+            await connection.query(
+        `UPDATE ticket_handoffs
+         SET handoff_status = 'CANCELLED'
+         WHERE ticket_id = ?
+         AND handoff_status = 'PENDING'`,
+        [ticketId]
+    );
+            const [handoff] = await connection.query(
+                `INSERT INTO ticket_handoffs
+                 (
+                    ticket_id,
+                    conversation_id,
+                    assigned_by,
+                    assigned_to,
+                    handoff_status
+                 )
+                 VALUES (?, ?, ?, ?, 'PENDING')`,
+                [
+                    ticketId,
+                    conversations[0].conversation_id,
+                    userId,
+                    assigned_to
+                ]
+            );
+
+            handoffId = handoff.insertId;
+        }
+
+        await connection.commit();
 
         return res.status(200).json({
             message: 'Ticket assigned successfully',
             ticket_id: Number(ticketId),
-            assigned_to: Number(assigned_to)
+            assigned_to: Number(assigned_to),
+            handoff_created: handoffId !== null,
+            handoff_id: handoffId
         });
 
     } catch (error) {
+        await connection.rollback();
+
         console.error(error);
 
         return res.status(500).json({
             message: 'Failed to assign ticket'
         });
+
+    } finally {
+        connection.release();
     }
 };
+
+
+
+ // ACCEPT AI HANDOFF
+
+ // ACCEPT AI HANDOFF
+const acceptHandoff = async (req, res) => {
+    let connection;
+
+    try {
+        const ticketId = req.params.id;
+        const userId = req.user.user_id;
+        const role = req.user.role;
+
+        // Only support agents can accept handoffs
+        if (role !== 'SUPPORT_AGENT') {
+            return res.status(403).json({
+                message: 'Only support agents can accept handoffs'
+            });
+        }
+
+        connection = await db.getConnection();
+
+        await connection.beginTransaction();
+
+        // Check current ticket assignment
+        const [tickets] = await connection.query(
+            `SELECT ticket_id, assigned_to, status
+             FROM tickets
+             WHERE ticket_id = ?
+             FOR UPDATE`,
+            [ticketId]
+        );
+
+        if (
+            tickets.length === 0 ||
+            Number(tickets[0].assigned_to) !== Number(userId)
+        ) {
+            await connection.rollback();
+
+            return res.status(403).json({
+                message: 'Ticket is not currently assigned to you'
+            });
+        }
+
+        // Find pending handoff assigned to this agent
+        const [handoffs] = await connection.query(
+            `SELECT handoff_id, ticket_id, assigned_to, handoff_status
+             FROM ticket_handoffs
+             WHERE ticket_id = ?
+             AND assigned_to = ?
+             AND handoff_status = 'PENDING'
+             ORDER BY created_at DESC, handoff_id DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [ticketId, userId]
+        );
+
+        if (handoffs.length === 0) {
+            await connection.rollback();
+
+            return res.status(404).json({
+                message: 'No pending handoff found for this ticket'
+            });
+        }
+
+        const handoff = handoffs[0];
+
+        // Accept handoff
+        await connection.query(
+            `UPDATE ticket_handoffs
+             SET handoff_status = 'ACCEPTED',
+                 accepted_at = CURRENT_TIMESTAMP
+             WHERE handoff_id = ?`,
+            [handoff.handoff_id]
+        );
+
+        // Move ticket into progress
+        await connection.query(
+            `UPDATE tickets
+             SET status = 'IN_PROGRESS'
+             WHERE ticket_id = ?`,
+            [ticketId]
+        );
+
+        await connection.commit();
+
+        return res.status(200).json({
+            message: 'Handoff accepted successfully',
+            handoff_id: handoff.handoff_id,
+            ticket_id: Number(ticketId),
+            accepted_by: userId,
+            handoff_status: 'ACCEPTED',
+            ticket_status: 'IN_PROGRESS'
+        });
+
+    } catch (error) {
+        if (connection) {
+            await connection.rollback();
+        }
+
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to accept handoff'
+        });
+
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
 
 // ADD TICKET MESSAGE
 const addTicketMessage = async (req, res) => {
@@ -414,9 +600,9 @@ const addTicketMessage = async (req, res) => {
             });
         }
 
-        // Check ticket access
+        // Check whether ticket exists
         const [tickets] = await db.query(
-            `SELECT ticket_id, requester_id, assigned_to
+            `SELECT ticket_id, requester_id, assigned_to, team_id
              FROM tickets
              WHERE ticket_id = ?`,
             [ticketId]
@@ -430,22 +616,42 @@ const addTicketMessage = async (req, res) => {
 
         const ticket = tickets[0];
 
+        // Check customer access
         if (
             role === 'CUSTOMER' &&
-            ticket.requester_id !== senderId
+            Number(ticket.requester_id) !== Number(senderId)
         ) {
             return res.status(403).json({
                 message: 'Access denied'
             });
         }
 
+        // Check support agent access
         if (
             role === 'SUPPORT_AGENT' &&
-            ticket.assigned_to !== senderId
+            Number(ticket.assigned_to) !== Number(senderId)
         ) {
             return res.status(403).json({
                 message: 'Access denied'
             });
+        }
+
+        // Check team lead access
+        if (role === 'TEAM_LEAD') {
+            const [users] = await db.query(
+                'SELECT team_id FROM users WHERE user_id = ?',
+                [senderId]
+            );
+
+            if (
+                users.length === 0 ||
+                users[0].team_id === null ||
+                Number(users[0].team_id) !== Number(ticket.team_id)
+            ) {
+                return res.status(403).json({
+                    message: 'Access denied'
+                });
+            }
         }
 
         // Insert ticket message
@@ -472,8 +678,6 @@ const addTicketMessage = async (req, res) => {
         });
     }
 };
-
-
 
 // GET TICKET MESSAGES
 const getTicketMessages = async (req, res) => {
@@ -543,6 +747,7 @@ const getTicketMessages = async (req, res) => {
                 tm.ticket_id,
                 tm.sender_id,
                 u.full_name AS sender_name,
+                u.role AS sender_role,
                 tm.message,
                 tm.visibility,
                 tm.created_at
@@ -1024,6 +1229,264 @@ const getUnassignedTickets = async (req, res) => {
     }
 };
 
+// RESOLVE TICKET BY SUPPORT AGENT
+const resolveTicket = async (req, res) => {
+    let connection;
+
+    try {
+        const ticketId = req.params.id;
+        const userId = req.user.user_id;
+        const role = req.user.role;
+        const { resolution } = req.body;
+
+        if (role !== 'SUPPORT_AGENT') {
+            return res.status(403).json({
+                message: 'Only support agents can resolve tickets'
+            });
+        }
+
+        if (
+            typeof resolution !== 'string' ||
+            !resolution.trim()
+        ) {
+            return res.status(400).json({
+                message: 'Resolution details are required'
+            });
+        }
+
+        connection = await db.getConnection();
+
+        await connection.beginTransaction();
+
+        // Check ticket ownership and status
+        const [tickets] = await connection.query(
+            `SELECT ticket_id, status, assigned_to
+             FROM tickets
+             WHERE ticket_id = ?
+             FOR UPDATE`,
+            [ticketId]
+        );
+
+        if (
+            tickets.length === 0 ||
+            Number(tickets[0].assigned_to) !== Number(userId)
+        ) {
+            await connection.rollback();
+
+            return res.status(404).json({
+                message: 'Assigned ticket not found'
+            });
+        }
+
+        if (
+            tickets[0].status === 'RESOLVED' ||
+            tickets[0].status === 'CLOSED'
+        ) {
+            await connection.rollback();
+
+            return res.status(400).json({
+                message: 'Ticket is already resolved or closed'
+            });
+        }
+
+        // Check accepted handoff
+        const [handoffs] = await connection.query(
+            `SELECT handoff_id
+             FROM ticket_handoffs
+             WHERE ticket_id = ?
+             AND assigned_to = ?
+             AND handoff_status = 'ACCEPTED'
+             ORDER BY created_at DESC, handoff_id DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [ticketId, userId]
+        );
+
+        if (handoffs.length === 0) {
+            await connection.rollback();
+
+            return res.status(403).json({
+                message: 'No accepted handoff found for this ticket'
+            });
+        }
+
+        // Save public resolution message
+        await connection.query(
+            `INSERT INTO ticket_messages
+             (ticket_id, sender_id, message, visibility)
+             VALUES (?, ?, ?, 'PUBLIC')`,
+            [ticketId, userId, resolution.trim()]
+        );
+
+        // Update ticket status
+        await connection.query(
+            `UPDATE tickets
+             SET status = 'RESOLVED'
+             WHERE ticket_id = ?`,
+            [ticketId]
+        );
+
+        // Complete handoff
+        await connection.query(
+            `UPDATE ticket_handoffs
+             SET handoff_status = 'COMPLETED',
+                 completed_at = CURRENT_TIMESTAMP
+             WHERE handoff_id = ?`,
+            [handoffs[0].handoff_id]
+        );
+
+        await connection.commit();
+
+        return res.status(200).json({
+            message: 'Ticket resolved successfully',
+            ticket_id: Number(ticketId),
+            resolved_by: userId,
+            ticket_status: 'RESOLVED',
+            handoff_status: 'COMPLETED'
+        });
+
+    } catch (error) {
+        if (connection) {
+            await connection.rollback();
+        }
+
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to resolve ticket'
+        });
+
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
+// CUSTOMER CONFIRMS TICKET RESOLUTION
+const confirmTicketResolution = async (req, res) => {
+    let connection;
+
+    try {
+        const ticketId = req.params.id;
+        const userId = req.user.user_id;
+        const role = req.user.role;
+        const { resolved, feedback } = req.body;
+
+        if (role !== 'CUSTOMER') {
+            return res.status(403).json({
+                message: 'Only customers can confirm ticket resolution'
+            });
+        }
+
+        if (typeof resolved !== 'boolean') {
+            return res.status(400).json({
+                message: 'Resolved must be true or false'
+            });
+        }
+
+        if (
+            feedback !== undefined &&
+            (typeof feedback !== 'string' || !feedback.trim())
+        ) {
+            return res.status(400).json({
+                message: 'Feedback must be a non-empty string'
+            });
+        }
+
+        connection = await db.getConnection();
+
+        await connection.beginTransaction();
+
+        // Check ticket ownership and status
+        const [tickets] = await connection.query(
+            `SELECT ticket_id, requester_id, status
+             FROM tickets
+             WHERE ticket_id = ?
+             FOR UPDATE`,
+            [ticketId]
+        );
+
+        if (
+            tickets.length === 0 ||
+            Number(tickets[0].requester_id) !== Number(userId)
+        ) {
+            await connection.rollback();
+
+            return res.status(404).json({
+                message: 'Ticket not found'
+            });
+        }
+
+        if (tickets[0].status !== 'RESOLVED') {
+            await connection.rollback();
+
+            return res.status(400).json({
+                message: 'Only resolved tickets can be confirmed'
+            });
+        }
+
+        // Save customer feedback
+        if (feedback !== undefined) {
+            await connection.query(
+                `INSERT INTO ticket_messages
+                 (ticket_id, sender_id, message, visibility)
+                 VALUES (?, ?, ?, 'PUBLIC')`,
+                [ticketId, userId, feedback.trim()]
+            );
+        }
+
+        if (resolved) {
+            // Close ticket after customer confirmation
+            await connection.query(
+                `UPDATE tickets
+                 SET status = 'CLOSED'
+                 WHERE ticket_id = ?`,
+                [ticketId]
+            );
+        } else {
+            // Reopen ticket and release previous assignment
+            await connection.query(
+                `UPDATE tickets
+                 SET status = 'OPEN',
+                     assigned_to = NULL
+                 WHERE ticket_id = ?`,
+                [ticketId]
+            );
+        }
+
+        await connection.commit();
+
+        return res.status(200).json({
+            message: resolved
+                ? 'Resolution confirmed. Ticket closed successfully'
+                : 'Resolution not confirmed. Ticket reopened successfully',
+
+            ticket_id: Number(ticketId),
+            confirmed_by: userId,
+            customer_confirmed: resolved,
+            ticket_status: resolved ? 'CLOSED' : 'OPEN',
+            assigned_to: resolved ? undefined : null
+        });
+
+    } catch (error) {
+        if (connection) {
+            await connection.rollback();
+        }
+
+        console.error(error);
+
+        return res.status(500).json({
+            message: 'Failed to confirm ticket resolution'
+        });
+
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
 
 module.exports = {
     createTicket,
@@ -1031,11 +1494,14 @@ module.exports = {
     getTicketById,
     updateTicketStatus,
     assignTicket,
+    acceptHandoff,
     addTicketMessage,
     getTicketMessages,
     getSharedInbox,
     assignTicketToTeam,
     getTeamTickets,
     getAgentWorkload,
-    getUnassignedTickets
+    getUnassignedTickets,
+    resolveTicket,
+    confirmTicketResolution
 };
