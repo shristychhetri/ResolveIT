@@ -1,8 +1,10 @@
-
+const { createNotification } = require('../services/notificationService');
 const db = require('../config/db');
 
 // CREATE TICKET
 const createTicket = async (req, res) => {
+    let connection;
+
     try {
         const {
             subject,
@@ -18,7 +20,6 @@ const createTicket = async (req, res) => {
             });
         }
 
-        // Get logged-in user's ID
         const requesterId = req.user.user_id;
 
         // Get user's account ID
@@ -35,7 +36,7 @@ const createTicket = async (req, res) => {
 
         const accountId = users[0].account_id;
 
-        // Check whether category exists
+        // Check category
         const [categories] = await db.query(
             'SELECT category_id FROM ticket_categories WHERE category_id = ?',
             [category_id]
@@ -49,7 +50,6 @@ const createTicket = async (req, res) => {
 
         // Validate priority
         const allowedPriorities = ['LOW', 'NORMAL', 'HIGH', 'URGENT'];
-
         const ticketPriority = priority || 'NORMAL';
 
         if (!allowedPriorities.includes(ticketPriority)) {
@@ -58,11 +58,48 @@ const createTicket = async (req, res) => {
             });
         }
 
-        // Insert ticket into database
-        const [result] = await db.query(
+        // Fetch SLA policy
+        const [policies] = await db.query(
+            `SELECT response_time_hours, resolution_time_hours
+             FROM sla_policies
+             WHERE priority = ?`,
+            [ticketPriority]
+        );
+
+        if (policies.length === 0) {
+            return res.status(500).json({
+                message: 'SLA policy not configured for this priority'
+            });
+        }
+
+        const {
+            response_time_hours,
+            resolution_time_hours
+        } = policies[0];
+
+        // Calculate SLA deadlines
+        const now = new Date();
+
+        const responseDueAt = new Date(now);
+        responseDueAt.setHours(
+            responseDueAt.getHours() + response_time_hours
+        );
+
+        const resolutionDueAt = new Date(now);
+        resolutionDueAt.setHours(
+            resolutionDueAt.getHours() + resolution_time_hours
+        );
+
+        // Start transaction
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        // Create ticket
+        const [ticketResult] = await connection.query(
             `INSERT INTO tickets
-            (account_id, requester_id, category_id, subject, description, priority)
-            VALUES (?, ?, ?, ?, ?, ?)`,
+             (account_id, requester_id, category_id,
+              subject, description, priority)
+             VALUES (?, ?, ?, ?, ?, ?)`,
             [
                 accountId,
                 requesterId,
@@ -73,20 +110,51 @@ const createTicket = async (req, res) => {
             ]
         );
 
+        const ticketId = ticketResult.insertId;
+
+        // Create SLA record for the ticket
+        await connection.query(
+            `INSERT INTO ticket_sla
+             (ticket_id, response_due_at, resolution_due_at)
+             VALUES (?, ?, ?)`,
+            [
+                ticketId,
+                responseDueAt,
+                resolutionDueAt
+            ]
+        );
+
+        await connection.commit();
+
         return res.status(201).json({
-            message: 'Ticket created successfully',
-            ticket_id: result.insertId,
-            status: 'OPEN'
+            message: 'Ticket created successfully with SLA tracking',
+            ticket_id: ticketId,
+            priority: ticketPriority,
+            status: 'OPEN',
+            sla: {
+                response_due_at: responseDueAt,
+                resolution_due_at: resolutionDueAt
+            }
         });
 
     } catch (error) {
+        if (connection) {
+            await connection.rollback();
+        }
+
         console.error(error);
 
         return res.status(500).json({
             message: 'Failed to create ticket'
         });
+
+    } finally {
+        if (connection) {
+            connection.release();
+        }
     }
 };
+
 
 // GET MY TICKETS
 const getMyTickets = async (req, res) => {
@@ -287,10 +355,7 @@ const updateTicketStatus = async (req, res) => {
         });
     }
 };
-
-
-
-// ASSIGN TICKET TO SUPPORT AGENT
+//ASSIGN TICKET
 const assignTicket = async (req, res) => {
     const connection = await db.getConnection();
 
@@ -368,7 +433,7 @@ const assignTicket = async (req, res) => {
             });
         }
 
-        // Check whether agent belongs to the ticket's team
+        // Check whether agent belongs to ticket's team
         if (
             ticket.team_id === null ||
             Number(agents[0].team_id) !== Number(ticket.team_id)
@@ -388,7 +453,7 @@ const assignTicket = async (req, res) => {
             [assigned_to, ticketId]
         );
 
-        // Check whether this ticket has an escalated AI conversation
+        // Check for escalated AI conversation
         const [conversations] = await connection.query(
             `SELECT conversation_id
              FROM ai_conversations
@@ -401,17 +466,18 @@ const assignTicket = async (req, res) => {
 
         let handoffId = null;
 
-        // Create handoff record for AI-escalated tickets
+        // Create handoff for AI-escalated tickets
         if (conversations.length > 0) {
 
-                // Cancel previous pending handoffs during reassignment
+            // Cancel previous pending handoffs
             await connection.query(
-        `UPDATE ticket_handoffs
-         SET handoff_status = 'CANCELLED'
-         WHERE ticket_id = ?
-         AND handoff_status = 'PENDING'`,
-        [ticketId]
-    );
+                `UPDATE ticket_handoffs
+                 SET handoff_status = 'CANCELLED'
+                 WHERE ticket_id = ?
+                 AND handoff_status = 'PENDING'`,
+                [ticketId]
+            );
+
             const [handoff] = await connection.query(
                 `INSERT INTO ticket_handoffs
                  (
@@ -433,6 +499,28 @@ const assignTicket = async (req, res) => {
             handoffId = handoff.insertId;
         }
 
+        // Create appropriate notification
+        const notificationType = handoffId !== null
+            ? 'AI_HANDOFF'
+            : 'TICKET_ASSIGNED';
+
+        const notificationTitle = handoffId !== null
+            ? 'AI Handoff Assigned'
+            : 'New Ticket Assigned';
+
+        const notificationMessage = handoffId !== null
+            ? `AI has escalated Ticket #${ticketId} to human support. The ticket has been assigned to you.`
+            : `Ticket #${ticketId} has been assigned to you.`;
+
+        await createNotification(
+            assigned_to,
+            ticketId,
+            notificationType,
+            notificationTitle,
+            notificationMessage,
+            connection
+        );
+
         await connection.commit();
 
         return res.status(200).json({
@@ -440,7 +528,9 @@ const assignTicket = async (req, res) => {
             ticket_id: Number(ticketId),
             assigned_to: Number(assigned_to),
             handoff_created: handoffId !== null,
-            handoff_id: handoffId
+            handoff_id: handoffId,
+            notification_type: notificationType,
+            notification_created: true
         });
 
     } catch (error) {
@@ -457,9 +547,6 @@ const assignTicket = async (req, res) => {
     }
 };
 
-
-
- // ACCEPT AI HANDOFF
 
  // ACCEPT AI HANDOFF
 const acceptHandoff = async (req, res) => {
@@ -571,8 +658,9 @@ const acceptHandoff = async (req, res) => {
 };
 
 
-// ADD TICKET MESSAGE
 const addTicketMessage = async (req, res) => {
+    let connection;
+
     try {
         const ticketId = req.params.id;
         const senderId = req.user.user_id;
@@ -580,7 +668,7 @@ const addTicketMessage = async (req, res) => {
 
         const { message, visibility } = req.body;
 
-        if (!message || !message.trim()) {
+        if (typeof message !== 'string' || !message.trim()) {
             return res.status(400).json({
                 message: 'Message is required'
             });
@@ -654,28 +742,58 @@ const addTicketMessage = async (req, res) => {
             }
         }
 
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
         // Insert ticket message
-        const [result] = await db.query(
+        const [result] = await connection.query(
             `INSERT INTO ticket_messages
              (ticket_id, sender_id, message, visibility)
              VALUES (?, ?, ?, ?)`,
             [ticketId, senderId, message.trim(), messageVisibility]
         );
 
+        let firstResponseRecorded = false;
+
+        // Record first public response from support agent
+        if (role === 'SUPPORT_AGENT' && messageVisibility === 'PUBLIC') {
+            const [slaResult] = await connection.query(
+                `UPDATE ticket_sla
+                 SET first_response_at = CURRENT_TIMESTAMP
+                 WHERE ticket_id = ?
+                 AND first_response_at IS NULL`,
+                [ticketId]
+            );
+
+            firstResponseRecorded = slaResult.affectedRows > 0;
+        }
+
+        await connection.commit();
+
         return res.status(201).json({
             message: 'Ticket message added successfully',
             message_id: result.insertId,
             ticket_id: Number(ticketId),
             sender_id: senderId,
-            visibility: messageVisibility
+            visibility: messageVisibility,
+            first_response_recorded: firstResponseRecorded
         });
 
     } catch (error) {
+        if (connection) {
+            await connection.rollback();
+        }
+
         console.error(error);
 
         return res.status(500).json({
             message: 'Failed to add ticket message'
         });
+
+    } finally {
+        if (connection) {
+            connection.release();
+        }
     }
 };
 
@@ -1229,7 +1347,6 @@ const getUnassignedTickets = async (req, res) => {
     }
 };
 
-// RESOLVE TICKET BY SUPPORT AGENT
 const resolveTicket = async (req, res) => {
     let connection;
 
@@ -1255,7 +1372,6 @@ const resolveTicket = async (req, res) => {
         }
 
         connection = await db.getConnection();
-
         await connection.beginTransaction();
 
         // Check ticket ownership and status
@@ -1326,6 +1442,21 @@ const resolveTicket = async (req, res) => {
             [ticketId]
         );
 
+        // Record SLA resolution timestamp and detect late resolution
+        await connection.query(
+            `UPDATE ticket_sla
+             SET resolved_at = CURRENT_TIMESTAMP,
+                 resolution_breached =
+                    CASE
+                        WHEN resolution_due_at < CURRENT_TIMESTAMP
+                        THEN TRUE
+                        ELSE resolution_breached
+                    END
+             WHERE ticket_id = ?
+             AND resolved_at IS NULL`,
+            [ticketId]
+        );
+
         // Complete handoff
         await connection.query(
             `UPDATE ticket_handoffs
@@ -1342,7 +1473,8 @@ const resolveTicket = async (req, res) => {
             ticket_id: Number(ticketId),
             resolved_by: userId,
             ticket_status: 'RESOLVED',
-            handoff_status: 'COMPLETED'
+            handoff_status: 'COMPLETED',
+            sla_resolution_recorded: true
         });
 
     } catch (error) {

@@ -9,7 +9,10 @@ const authRoutes = require('./routes/authRoutes');
 const accountRoutes = require('./routes/accountRoutes');
 const ticketRoutes = require('./routes/ticketRoutes');
 const aiRoutes = require('./routes/aiRoutes');
-
+const teamRoutes = require('./routes/teamRoutes');
+const escalationRoutes = require('./routes/escalationRoutes');
+const slaRoutes = require('./routes/slaRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
 const app = express();
 
 // Middleware
@@ -21,7 +24,10 @@ app.use('/api/auth', authRoutes);
 app.use('/api/accounts', accountRoutes);
 app.use('/api/tickets', ticketRoutes);
 app.use('/api/ai', aiRoutes);
-
+app.use('/api/teams', teamRoutes);
+app.use('/api/escalations', escalationRoutes);
+app.use('/api/sla', slaRoutes);
+app.use('/api/notifications', notificationRoutes);
 // Test route
 app.get('/', (req, res) => {
     res.json({
